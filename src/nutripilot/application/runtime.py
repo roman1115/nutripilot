@@ -114,17 +114,40 @@ async def start_container(container: ApplicationContainer) -> None:
         )
         checkpointer = await stack.enter_async_context(_postgres_checkpointer(container))
         # API and Worker can first-start together; PostgreSQL IF NOT EXISTS is not a DDL lock.
+        # Poll pg_try_advisory_lock so waiting callers finish their query and release virtualxid,
+        # preventing a deadlock with CREATE INDEX CONCURRENTLY inside checkpointer.setup().
         async with store.engine.connect() as connection:
             connection = await connection.execution_options(isolation_level="AUTOCOMMIT")
-            await connection.execute(text("SELECT pg_advisory_lock(1878765101)"))
+            deadline = asyncio.get_running_loop().time() + 60.0
+            locked = False
             try:
+                while True:
+                    locked = bool(
+                        (
+                            await connection.execute(
+                                text("SELECT pg_try_advisory_lock(1878765101)")
+                            )
+                        ).scalar_one()
+                    )
+                    if locked:
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError(
+                            "Timed out waiting for PostgreSQL checkpointer setup advisory lock"
+                        )
+                    await asyncio.sleep(0.05)
                 await checkpointer.setup()
-            finally:
-                try:
-                    await connection.execute(text("SELECT pg_advisory_unlock(1878765101)"))
-                except BaseException:
+            except BaseException:
+                if not locked:
                     await connection.invalidate()
-                    raise
+                raise
+            finally:
+                if locked:
+                    try:
+                        await connection.execute(text("SELECT pg_advisory_unlock(1878765101)"))
+                    except BaseException:
+                        await connection.invalidate()
+                        raise
         graph = create_agent_graph(
             gateway=container.gateway,
             tool_executor=executor,

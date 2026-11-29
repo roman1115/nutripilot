@@ -50,4 +50,18 @@
 
 - 本次 4 轮真实 `qwen-plus` 为小样本功能与流式时序验证，不代表整体事实准确率；第 2 轮在真实模型下触发修订并按既有质量规则降级，说明真实做法问答仍需在后续“回答质量”专项中继续优化。
 - 真实模型环境下未运行 Playwright 浏览器实测；容器内浏览器回归使用的是 Fake 模型与内存存储。
-- 本次未启用本地 PostgreSQL / Redis / Qdrant 跑外部基础设施专项（全量回归中 26 项外部测试按配置跳过），亦未执行生产镜像重打或服务部署。
+- 首轮本地回归时未启用本地 PostgreSQL / Redis / Qdrant，亦未执行生产镜像重打或服务部署；以下第 4 节已补齐本地外部基础设施验证与工程收尾。
+
+## 4. 工程收尾与真实基础设施复验（2026-11-29 续）
+
+- **Windows CRLF 根治**：新增根目录 [`.gitattributes`](../.gitattributes) 锁定 `data/**`、`docs/specs/**`、`*.json`、`*.sh` 为 LF 行尾并重检出，消除 `data/supplemental_ingredients.json` SHA-256 差异，`tests/unit/test_food_catalog.py` **32 passed（2.75s）**。
+- **PostgreSQL 并发启动死锁修复**：修复 [应用运行时](../src/nutripilot/application/runtime.py) 中 `start_container` 的 `checkpointer.setup()` 锁竞争问题，将阻塞 `pg_advisory_lock` 改为非阻塞 `pg_try_advisory_lock` 轮询（超时 60s），避免等待方持有活跃 `virtualxid` 阻塞持锁方的 `CREATE INDEX CONCURRENTLY`。`test_real_api_and_worker_can_initialize_an_empty_checkpoint_schema` 连续两次通过（7.15s / 7.30s）。
+- **新增真实 PG 流式持久化用例**：在 [流式集成测试](../tests/integration/test_chat_streaming.py) 补充 `test_postgres_durable_sse_streams_and_persists_partial_cancel`，在真实 PostgreSQL + Redis + `ChatWorker` 下验证流式事件落库、重连 `after` 去重与途中 `/cancel` 方案 B 持久化及 `/snapshot` 一致性。
+- **启用本地外部基础设施的全量回归（`NUTRIPILOT_TEST_EXTERNAL=1` + 本地 Docker PG / Redis / Qdrant）**：
+  - `ruff check .`：通过（0 错误）。
+  - `mypy --explicit-package-bases src/nutripilot apps`（136 文件）：通过（0 错误）。
+  - 全量 `pytest -rs -o faulthandler_timeout=60`：**984 passed, 3 skipped, 0 failed（334.49s）**。
+  - 3 项跳过明细（按环境与选项门控）：
+    - `tests/integration/test_diet_persistence.py::test_real_isolated_schema_dump_and_restore`（未设 `NUTRIPILOT_TEST_BACKUP=1`，测试容器内无 `docker` CLI）；
+    - `tests/integration/test_diet_backup_cli.py::test_offline_backup_command_restores_media_and_replays_current_deletions`（未设 `NUTRIPILOT_TEST_BACKUP=1`，测试容器内无 `docker` CLI）；
+    - `tests/integration/test_diet_load.py::test_twenty_owners_with_ten_thousand_records_each`（未设 `NUTRIPILOT_TEST_DIET_LOAD=1` A13 压测）。

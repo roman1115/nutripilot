@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
@@ -353,3 +354,120 @@ async def test_cancel_blocks_unsafe_partial_text_with_standard_message() -> None
         assert final["unverified_partial"] is False
         assert "治愈" not in final["message"]
         assert "已停止本轮请求" in final["message"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    os.getenv("NUTRIPILOT_TEST_EXTERNAL") != "1",
+    reason="Set NUTRIPILOT_TEST_EXTERNAL=1 for real PostgreSQL streaming tests",
+)
+async def test_postgres_durable_sse_streams_and_persists_partial_cancel(tmp_path) -> None:
+    database_url = os.getenv(
+        "NUTRIPILOT_TEST_DATABASE_URL",
+        "postgresql+asyncpg://nutripilot:nutripilot@127.0.0.1:5432/nutripilot",
+    )
+    user_id = 5_000_000_000 + uuid4().int % 1_000_000_000
+    settings = Settings(
+        _env_file=None,
+        app_mode="docker",
+        model_provider="fake",
+        embedding_provider="hashing",
+        rerank_provider="lexical",
+        database_url=database_url,
+        redis_url="redis://127.0.0.1:6379/0",
+        mcp_enabled=False,
+        chat_queue=f"stream-pg-{uuid4().hex}",
+        run_store_path=str(tmp_path / "streaming.sqlite3"),
+        diet_deletion_journal_root=str(tmp_path / "deletions"),
+    )
+    gateway = StreamingFakeGateway()
+    app = create_app(build_container(gateway=gateway, settings=settings))
+    headers = {"X-User-ID": str(user_id)}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test", headers=headers
+        ) as client,
+    ):
+        container = app.state.container
+        assert container.chat_runs is not None
+        worker = ChatWorker(container.chat_service, container.chat_runs.store, settings)
+        worker_task = asyncio.create_task(worker.run())
+        await asyncio.wait_for(worker.ready.wait(), 5)
+        try:
+            thread = uuid4().hex
+            submit = await client.post(
+                f"/api/v1/threads/{thread}/runs",
+                json={"message": "推荐一份鸡胸肉晚餐", "request_id": uuid4().hex},
+            )
+            assert submit.status_code == 202
+            run = submit.json()
+            done = await _wait_terminal(container, run["id"], user_id)
+            assert done["status"] == "completed"
+
+            replay_all = await client.get(f"/api/v1/runs/{run['id']}/events?after=0")
+            assert replay_all.status_code == 200
+            events = _parse_sse_events(replay_all.text)
+            types = [event["type"] for event in events]
+            assert "tool_start" in types
+            assert "tool_end" in types
+            assert "delta" in types
+            assert types[-1] == "completed"
+
+            delta_ids = [event["id"] for event in events if event["type"] == "delta"]
+            replay_after = await client.get(
+                f"/api/v1/runs/{run['id']}/events?after={delta_ids[-1]}"
+            )
+            tail_events = _parse_sse_events(replay_after.text)
+            assert all(event["id"] > delta_ids[-1] for event in tail_events)
+
+            snapshot = (await client.get(f"/api/v1/threads/{thread}/snapshot")).json()
+            assert snapshot["run"]["status"] == "completed"
+            assert (
+                snapshot["final_response"]["message"]
+                == done["result"]["final_response"]["message"]
+            )
+
+            # Second turn: verify mid-stream /cancel persists unverified_partial in PostgreSQL.
+            gateway.emitted_first.clear()
+            gateway.delta_gate = asyncio.Event()
+            gateway.queue_response(
+                "recommendation",
+                {
+                    "response": {
+                        "message": (
+                            "鸡胸肉冷水下锅加少许姜片，水开后转小火焖熟，"
+                            "这样可以减少水分流失并保持嫩度。\n第二段尚未说完的内容"
+                        ),
+                        "recommendations": [],
+                        "source_ids": [],
+                    }
+                },
+            )
+            thread2 = uuid4().hex
+            run2 = (
+                await client.post(
+                    f"/api/v1/threads/{thread2}/runs",
+                    json={"message": "鸡胸肉怎么做才不容易柴？", "request_id": uuid4().hex},
+                )
+            ).json()
+            await asyncio.wait_for(gateway.emitted_first.wait(), 5)
+            await asyncio.sleep(0.05)
+            cancel_resp = await client.post(f"/api/v1/runs/{run2['id']}/cancel")
+            assert cancel_resp.status_code == 200
+            done2 = await _wait_terminal(container, run2["id"], user_id)
+            assert done2["status"] == "cancelled"
+            final2 = done2["result"]["final_response"]
+            assert final2["unverified_partial"] is True
+            assert "鸡胸肉冷水下锅" in final2["message"]
+            assert any("未经完整核对" in w for w in final2["warnings"])
+
+            snap2 = (await client.get(f"/api/v1/threads/{thread2}/snapshot")).json()
+            assert snap2["final_response"]["message"] == final2["message"]
+            assert snap2["messages"][-1]["content"] == final2["message"]
+        finally:
+            if gateway.delta_gate is not None:
+                gateway.delta_gate.set()
+            await worker.close()
+            await worker_task

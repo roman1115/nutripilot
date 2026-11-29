@@ -1,0 +1,5 @@
+* text=auto
+data/** text eol=lf
+docs/specs/** text eol=lf
+*.json text eol=lf
+*.sh text eol=lf

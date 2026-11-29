@@ -1,5 +1,15 @@
 # NutriPilot 当前状态
 
+## 工程收尾与外部基础设施验证（2026-11-29）
+
+- 新增根目录 `.gitattributes` 锁定 `data/**`、`docs/specs/**`、`*.json`、`*.sh` 为 LF 换行并重检出对应目录，彻底消除 Windows CRLF 造成的 `data/supplemental_ingredients.json` SHA-256 差异；`tests/unit/test_food_catalog.py` **32 passed**。
+- 修复 `src/nutripilot/application/runtime.py` 中 `start_container` 的既有 PostgreSQL 并发启动死锁：将阻塞式 `SELECT pg_advisory_lock(1878765101)` 改为非阻塞 `SELECT pg_try_advisory_lock(1878765101)` 轮询（超时 60s、异常释放连接），避免等待方持有活跃 `virtualxid` 阻塞持锁方在 `checkpointer.setup()` 内执行的 `CREATE INDEX CONCURRENTLY`；并发初始化测试连续两次（7.15s / 7.30s）稳定通过。
+- 在 `tests/integration/test_chat_streaming.py` 补充真实 PostgreSQL 流式集成测试 `test_postgres_durable_sse_streams_and_persists_partial_cancel`，验证真实 PG 下 `tool_start`/`tool_end`/`delta`/`completed` 落库、`after` 重放去重以及途中 `/cancel` 的方案 B `unverified_partial=True` 与 `/snapshot` 刷新一致。
+- 容器内（`nutripilot-dev:test`、`--network host`，启用本地 Docker PostgreSQL 16 / Redis 7 / Qdrant v1.14.1，显式覆盖 `.env` 以保留无外部凭据测试的 `demo` 默认值）全量验证：
+  - `ruff check .` 与 `mypy --explicit-package-bases src/nutripilot apps`（136 文件）通过（0 错误）；
+  - 全量 `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**984 passed, 3 skipped, 0 failed（334.49s）**；3 项跳过分别为未启用 `NUTRIPILOT_TEST_BACKUP=1`（容器内无 `docker` CLI，涉及 `test_real_isolated_schema_dump_and_restore` 与 `test_offline_backup_command_restores_media_and_replays_current_deletions`）与未启用 `NUTRIPILOT_TEST_DIET_LOAD=1`（A13 负载压测）。
+- 未在真实模型下重跑 Playwright 浏览器回归，未重打生产镜像或部署；记录更新见[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。
+
 ## 真实流式输出本地验收完成（2026-11-29）
 
 - 打通 `RecommendationAgent`（`recommendation-v60`）正文真实流式输出：
