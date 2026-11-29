@@ -114,6 +114,7 @@ class GetRecipeMCPResult(BaseModel):
     raw_quantities: str = Field(max_length=4000)
     instructions: str = Field(min_length=1, max_length=4000)
     allergens: list[str]
+    preparation_note: str | None = Field(default=None, max_length=1000)
     citation: dict[str, Any]
 
 

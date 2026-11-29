@@ -216,6 +216,7 @@ class NutritionMCPService:
             raw_quantities=recipe.raw_quantities,
             instructions=recipe.instructions,
             allergens=meal.allergens,
+            preparation_note=recipe.preparation_note,
             citation={
                 "source_id": f"recipe:{recipe.id}",
                 "title": f"{source.name} · {recipe.name}",

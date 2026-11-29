@@ -196,6 +196,12 @@ def _answer_data(value: Any, message: str) -> Any:
             continue
         if key == "nutrition" and isinstance(item, dict):
             item = dict(item)
+            note = item.get("calculation_note")
+            if isinstance(note, str) and "本配方采用版本：" in note:
+                version_part = note.split("本配方采用版本：", 1)[1]
+                version_part = version_part.split("项目换算或默认用量：", 1)[0].strip()
+                if version_part:
+                    item["recipe_version_note"] = version_part
             for field, terms in (
                 ("fiber_g", ("纤维",)), ("sodium_mg", ("钠", "盐")),
             ):
@@ -893,11 +899,44 @@ def prose_issues(
     if re.search(r"你.{0,16}(?:患有|确诊)|治愈|替代药物|停药|处方", text):
         issues.append("PERSONAL_OR_MEDICAL_CLAIM")
     declared = merge_dietary_terms(state.get("dietary_constraints", {}).get("allergens"))
-    if re.search(r"你.{0,16}过敏", text) and (
-        not (claimed := extract_declared_allergens(text))
-        or set(claimed) - set(declared)
+    for clause in re.split(r"[。；;！？!?\n]", text):
+        if not re.search(r"(?:你|您).{0,16}过敏", clause):
+            continue
+        if re.search(
+            r"(?:如果|若|倘若|假如|如有)[^，,]{0,8}(?:你|您)"
+            r"|对[^，,]{1,16}过敏(?:者|人群|的话|时)"
+            r"|(?:未|没有|没|无)(?:记录|设置|填写|提供|发现|声明|涉及)[^，,]{0,10}过敏"
+            r"|(?:你|您)[^，,]{0,6}(?:未|没有|无|不)(?:存在|涉及|有)?(?:任何|已知|相关)?过敏",
+            clause,
+        ):
+            continue
+        claimed = extract_declared_allergens(clause)
+        if not claimed or set(claimed) - set(declared):
+            issues.append("PERSONAL_OR_MEDICAL_CLAIM")
+            break
+    if re.search(
+        r"(?<![A-Za-z0-9_])(?:meal_id\s*[:：=]\s*\d+|(?:meal|recipe):\d+"
+        r"|half_recipe_estimate|computed_comparisons|nutrition_calculations"
+        r"|dietary_constraints|answer_task|available_sources|candidate_ids"
+        r"|meal_role|preparation_note|recipe_version_note|raw_ingredients|raw_quantities"
+        r"|allergens?"
+        r")(?![A-Za-z0-9_])",
+        text,
+        re.IGNORECASE,
     ):
-        issues.append("PERSONAL_OR_MEDICAL_CLAIM")
+        issues.append("INTERNAL_ID_LEAK")
+    max_kcal = state.get("slots", {}).get("max_calories_kcal")
+    if isinstance(max_kcal, (int, float)) and not isinstance(max_kcal, bool) and 0 < max_kcal < 20:
+        scaled = round(max_kcal * 1000)
+        if scaled >= 1000 and re.search(
+            rf"(?:不超过|低于|小于|上限为?|≤|<=|即)\s*{scaled}\s*(?:千卡|大卡|kcal)"
+            rf"|{scaled}\s*(?:千卡|大卡|kcal)\s*[（(]即\s*{max_kcal:g}\s*(?:千卡|大卡|kcal)",
+            text,
+            re.IGNORECASE,
+        ):
+            issues.append(
+                f"CALORIE_UNIT_CONFUSION: 用户限制是{max_kcal:g}千卡，不要误写成{scaled}千卡。"
+            )
     conflicts = dietary_prose_conflicts(text, merge_dietary_terms(
         declared, state.get("dietary_constraints", {}).get("excluded_ingredients"),
     ))

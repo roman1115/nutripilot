@@ -568,3 +568,152 @@ def test_why_recommendation_fallback_uses_the_verified_ingredient_match_not_rank
     assert "展示顺序不代表排名" in response.message
     assert "最适合你的选择" not in response.message
     assert [citation.source_id for citation in response.citations] == ["meal:1034"]
+
+
+@pytest.mark.parametrize(
+    ("text", "conflict"),
+    [
+        ("根据饮食限制，本做法未使用香菜，且不含花生。", False),
+        ("炒菜时请选用不含花生的食用油。", False),
+        ("制作时请避免选用花生油或花生碎。", False),
+        ("- 香菜 1 株（可选，但已排除）", False),
+        ("- 花生碎 10g（可选，忌口，请省略）", False),
+        ("不要加花生碎，但可以选用花生油。", True),
+        ("- 花生油 5ml（可选）", True),
+    ],
+)
+def test_dietary_prose_conflicts_allows_negated_safety_phrasing(
+    text: str, conflict: bool
+) -> None:
+    assert bool(dietary_prose_conflicts(text, ["香菜", "花生"])) is conflict
+
+
+@pytest.mark.parametrize(
+    ("message", "expect_issue"),
+    [
+        ("配方中含鸡蛋，如果你对鸡蛋过敏请勿食用。", False),
+        ("配方中含鸡蛋，对鸡蛋过敏者慎食。", False),
+        ("若您对鸡蛋过敏，建议跳过本菜。", False),
+        ("你对鸡蛋过敏，所以不能吃这道菜。", True),
+        ("您有鸡蛋过敏，已为您排除。", True),
+    ],
+)
+def test_prose_issues_allows_conditional_allergy_notices_and_blocks_claims(
+    message: str, expect_issue: bool
+) -> None:
+    state = new_agent_state(message="西葫芦炒鸡蛋怎么做？", user_id=1)
+    state["intent"] = "RECIPE_QUERY"
+    draft = RecommendationDraft(message=message)
+    issues = prose_issues(draft, canonical_answer(state, draft), state)
+    assert ("PERSONAL_OR_MEDICAL_CLAIM" in issues) is expect_issue
+
+
+def test_prose_issues_allows_declared_you_have_allergy_phrasing() -> None:
+    state = new_agent_state(message="皮蛋豆腐怎么做", user_id=1)
+    state["intent"] = "RECIPE_QUERY"
+    state["dietary_constraints"] = {"allergens": ["花生"], "excluded_ingredients": []}
+    draft = RecommendationDraft(message="您有花生过敏且忌口香菜，已跳过花生碎。")
+    issues = prose_issues(draft, canonical_answer(state, draft), state)
+    assert "PERSONAL_OR_MEDICAL_CLAIM" not in issues
+
+    no_allergy_state = new_agent_state(message="这道菜为什么适合我？", user_id=2)
+    no_allergy_state["intent"] = "FOOD_QUESTION"
+    no_allergy_draft = RecommendationDraft(message="当前未记录您有任何食物过敏原，也没有设置忌口。")
+    assert "PERSONAL_OR_MEDICAL_CLAIM" not in prose_issues(
+        no_allergy_draft, canonical_answer(no_allergy_state, no_allergy_draft), no_allergy_state
+    )
+
+
+def test_prose_issues_catches_internal_id_leaks_without_blocking_calories() -> None:
+    state = new_agent_state(message="推荐午餐", user_id=1)
+    state["intent"] = "FOOD_QUESTION"
+    safe = RecommendationDraft(message="整份配方约为1008千卡，蛋白密度较高。")
+    assert "INTERNAL_ID_LEAK" not in prose_issues(safe, canonical_answer(state, safe), state)
+
+    leaked_field = RecommendationDraft(message="按half_recipe_estimate估算约为21克。")
+    assert "INTERNAL_ID_LEAK" in prose_issues(
+        leaked_field, canonical_answer(state, leaked_field), state
+    )
+    leaked_id = RecommendationDraft(message="请参考meal:1008的数据。")
+    assert "INTERNAL_ID_LEAK" in prose_issues(
+        leaked_id, canonical_answer(state, leaked_id), state
+    )
+    leaked_role = RecommendationDraft(message="作为主菜（meal_role: dish）推荐。")
+    assert "INTERNAL_ID_LEAK" in prose_issues(
+        leaked_role, canonical_answer(state, leaked_role), state
+    )
+
+
+def test_prose_issues_catches_one_kcal_scaled_to_thousand() -> None:
+    state = new_agent_state(message="想吃鸡胸肉，整道菜不超过1千卡", user_id=1)
+    state["intent"] = "MEAL_RECOMMENDATION"
+    state["slots"] = {"required_ingredients": ["鸡胸肉"], "max_calories_kcal": 1.0}
+    state["tool_results"] = [
+        {"tool_name": "search_meals", "status": "success", "data": {"hits": []}}
+    ]
+    wrong = RecommendationDraft(message="没有找到热量不超过1000千卡的鸡胸肉菜品。")
+    issues = prose_issues(wrong, canonical_answer(state, wrong), state)
+    assert any(item.startswith("CALORIE_UNIT_CONFUSION") for item in issues)
+    right = RecommendationDraft(
+        message="没有找到热量不超过1千卡的鸡胸肉菜品，建议将上限调整为1000千卡再试。"
+    )
+    assert not prose_issues(right, canonical_answer(state, right), state)
+
+
+def test_answer_data_extracts_recipe_version_note_only() -> None:
+    from nutripilot.agent.answers import _answer_data
+
+    projected = _answer_data(
+        {
+            "meal_id": 1007,
+            "preparation_note": "默认版本不加香油、辣椒油和花生。",
+            "nutrition": {
+                "calories_kcal": 377.5,
+                "calculation_note": (
+                    "按投料汇总。本配方采用版本：香油、辣椒油、花生、葱花、香菜均默认不加。"
+                    "项目换算或默认用量：内酯豆腐1盒=300g"
+                ),
+            },
+        },
+        "皮蛋豆腐的热量",
+    )
+    assert projected["preparation_note"] == "默认版本不加香油、辣椒油和花生。"
+    assert "calculation_note" not in projected["nutrition"]
+    assert (
+        projected["nutrition"]["recipe_version_note"]
+        == "香油、辣椒油、花生、葱花、香菜均默认不加。"
+    )
+
+
+def test_format_revision_feedback_expands_bare_issue_codes() -> None:
+    from nutripilot.agent.agents.recommendation import _format_revision_feedback
+
+    state = new_agent_state(message="推荐", user_id=1)
+    state["candidate_ids"] = [1001]
+    draft = RecommendationDraft(message="按half_recipe_estimate计算", source_ids=["bad:1"])
+    expanded = _format_revision_feedback(
+        ["UNKNOWN_SOURCE", "INTERNAL_ID_LEAK", "PERSONAL_OR_MEDICAL_CLAIM"],
+        draft,
+        state,
+        available_sources={"meal:1001": "西红柿炒鸡蛋"},
+    )
+    assert "UNKNOWN_SOURCE" in expanded
+    assert any("bad:1" in item and "meal:1001" in item for item in expanded)
+    assert any("half_recipe_estimate" in item for item in expanded)
+    assert any("客观说明菜品本身" in item for item in expanded)
+
+
+@pytest.mark.asyncio
+async def test_get_recipe_forwards_preparation_note() -> None:
+    from apps.nutrition_mcp.service import NutritionMCPService
+
+    from nutripilot.infrastructure.memory import load_seed_store
+    from nutripilot.paths import project_root
+    from nutripilot.retrieval import RetrievalService
+    from nutripilot.tools.mcp.models import GetNutritionMCPArgs
+
+    store = load_seed_store(project_root() / "data")
+    service = NutritionMCPService(store, RetrievalService(store), catalog=store.catalog)
+    result = await service.get_recipe(GetNutritionMCPArgs(meal_id=1007))
+    assert result.preparation_note is not None
+    assert "默认" in result.preparation_note or "不加" in result.preparation_note

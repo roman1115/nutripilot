@@ -1,5 +1,19 @@
 # NutriPilot 当前状态
 
+## 回答质量专项治理与本地重新验收（2026-11-29）
+
+- 完成回答质量专项治理（保持「直接回答 + 真实流式输出」与不恢复在线全文审核的边界，未改前端 `web/`）：
+  - **修复确定性误伤**：扩展 [guards.py](src/nutripilot/safety/guards.py) 中 `dietary_prose_conflicts` 的安全否定前缀（`未/并未/没有/无需/禁止/禁用/忌用/切勿/排除/忌口` 等）与间隔否定识别，消除基线摸底抓获的“西葫芦炒鸡蛋”正文“未使用香菜”被误判降级问题；扩展 `extract_declared_allergens` 支持“有……过敏”；修复 [answers.py](src/nutripilot/agent/answers.py) 中 `PERSONAL_OR_MEDICAL_CLAIM` 对条件假设提醒和“未记录任何过敏原”否定陈述的误伤，新增 `INTERNAL_ID_LEAK` 与 `CALORIE_UNIT_CONFUSION`（防止 `1千卡` 被改写为 `不超过1000千卡`）拦截。
+  - **对齐配方版本与口径上下文**：`GetRecipeMCPResult` 新增并透传 `preparation_note`，`_answer_data` 从 `nutrition.calculation_note` 精确提取 `recipe_version_note`，让模型获得默认版本口径而不混入全量原料换算明细。
+  - **收敛 `recommendation-v61` 提示词与定位反馈**：保留可选配料标注、区分忌口与过敏、区分单道菜与完整一餐、禁输出英文内部字段与无依据“少油盐/低钠”、鸡肉做法直接用 74°C 温度计替代插筷判断；`_format_revision_feedback` 保留原精确错误码并追加定位明细，`response.fallback` Trace 记录 `last_issues`。
+- 最终代码工程回归（容器 `nutripilot-dev:test`、`--network host`，启用本地 Docker PG 16 / Redis 7 / Qdrant v1.14.1，显式覆盖 `.env` 以保留 `demo` 测试默认项）：
+  - `ruff check .`、`mypy --explicit-package-bases src/nutripilot apps`（136 文件）均通过（0 错误）；
+  - 全量 `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**1002 passed, 3 skipped, 0 failed（263.33s）**（3 项跳过分别为未启用 `NUTRIPILOT_TEST_BACKUP=1` 的备份恢复测试 2 项与未启用 `NUTRIPILOT_TEST_DIET_LOAD=1` 的 A13 负载压测 1 项）。
+- 隔离 `demo` 模式下真实 `qwen-plus` 复验：
+  - 新增 [`scripts/verify_answer_quality.py`](scripts/verify_answer_quality.py) 12 轮矩阵从基线 `11 completed, 1 degraded` 提升至 **12/12 `completed`（0 降级、0 备选切换，3 轮修订通过）**，解决西葫芦炒鸡蛋误拒降级、皮蛋豆腐可选配料与默认版本口径缺失、1 千卡改写及英文内部字段泄露；
+  - 既有 18 轮 `verify_conversational_answers.py` **17/18 通过，8/8 卡片来源一致**（第 17 轮“前两个有什么区别？”因模型两轮写出未标注过敏原菜品“不含/无过敏原”触发既有安全边界 `ALLERGEN_ABSENCE_NOT_VERIFIED` 而安全降级为确定性配方对比，保留该安全拦截与失败样本）。
+- 有限场景样本不折算整体准确率，`D2` 等自由文本仍偶见附带常见包装范围等轻微瑕疵；未改前端或运行真实模型浏览器测试，未重打生产镜像或部署。详见[回答质量专项验收记录](docs/answer-quality-acceptance-2026-11-29.md)。
+
 ## 工程收尾与外部基础设施验证（2026-11-29）
 
 - 新增根目录 `.gitattributes` 锁定 `data/**`、`docs/specs/**`、`*.json`、`*.sh` 为 LF 换行并重检出对应目录，彻底消除 Windows CRLF 造成的 `data/supplemental_ingredients.json` SHA-256 差异；`tests/unit/test_food_catalog.py` **32 passed**。
@@ -101,7 +115,7 @@
 | 本地验收完成 | 真实流式输出 | 已打通 `RecommendationAgent` 真实模型增量、合批 `chat_events`、修订/崩溃 `stream_reset`、断线去重、方案 B 持久化取消与记忆隔离、脱敏工具事件及安全 Markdown 增量渲染。[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。 |
 | 待设计 | 私人食谱 | 已有公共菜谱与个人食物；待支持完整食谱的创建编辑、食材步骤、份数与营养依据，并供推荐和餐单复用。 |
 | 待完善 | 长期画像与记忆管理 | 已有画像、滚动摘要和基础历史召回；待补字段来源/版本、选择性遗忘、更正失效和更复杂的历史检索。 |
-| 待完善与重新验收 | 回答质量 | 推荐/做法/营养问答已可用；待针对无依据推断、来源条件遗漏和配方一致性处理已知问题，并补完整真实场景回归，不以饮食管理验收代替。 |
+| 本地专项治理与复验完成（持续优化） | 回答质量 | 已完成 `recommendation-v61` 与确定性规则误伤修复、配方版本透传，真实 `qwen-plus` 12 轮矩阵 12/12 完成、18 轮自然对话 17/18 通过（1 项触发安全红线降级保留）；后续结合离线评测持续收敛。[专项验收记录](docs/answer-quality-acceptance-2026-11-29.md)。 |
 | 已明确后置 | 独立过敏原资料与提醒 | 已有过敏原过滤及个人食物的过敏原事实；独立资料维护和新增提醒机制仍待做，不能重复算作现有过滤未实现。 |
 | 待明确场景 | 联网研究、自定义Agent/MCP | 已有开发侧MCP接入；面向用户的联网研究及自定义工具配置需另行设计。已有Trace和评测，统计监控按实际缺口补充。 |
 | 上线前待完成，当前不部署 | 账户体系与正式部署 | 注册登录、账户恢复/注销、原业务数据迁移切换、部署加密/异机备份及30天实际销毁等另行交付；本地固定账号不替代公开账户体系。 |
