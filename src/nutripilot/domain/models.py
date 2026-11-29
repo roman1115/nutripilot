@@ -65,6 +65,7 @@ class DietMemoryReference(BaseModel):
 class FinalResponse(BaseModel):
     status: str = "completed"
     message: str
+    unverified_partial: bool = False
     recommendations: list[MealRecommendation] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

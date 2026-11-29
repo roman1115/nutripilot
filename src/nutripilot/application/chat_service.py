@@ -144,19 +144,8 @@ class ChatService:
                 "trace_id": state["trace_id"],
             },
         )
-        async for node, update in self.graph.astream_updates(state, config):
-            yield (
-                "progress",
-                {
-                    "component": node,
-                    "node": node,
-                    "status": "completed",
-                    "phase": update.get("phase"),
-                    "thread_id": state["thread_id"],
-                    "turn_id": state["turn_id"],
-                    "trace_id": state["trace_id"],
-                },
-            )
+        async for event_type, payload in self.graph.astream_updates(state, config):
+            yield event_type, payload
         final = await self.graph.aget_state(config)
         if final is None:
             raise RuntimeError("The Agent graph completed without a checkpointed state.")

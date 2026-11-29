@@ -53,6 +53,8 @@ def ordered_messages(state: AgentState) -> list[AnyMessage]:
 
 
 def diet_memory_content(message: AnyMessage, messages: list[AnyMessage]) -> Any:
+    if message.additional_kwargs.get("unverified_partial"):
+        return "上一轮助手回复在生成中途被用户停止，未完成完整核对，不作为事实或建议依据。"
     turn = message.additional_kwargs.get("turn_id") or str(message.id).rsplit(":", 1)[0]
     for candidate in messages:
         candidate_turn = candidate.additional_kwargs.get("turn_id") or str(candidate.id).rsplit(

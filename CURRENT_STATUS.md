@@ -1,5 +1,32 @@
 # NutriPilot 当前状态
 
+## 真实流式输出本地验收完成（2026-11-29）
+
+- 打通 `RecommendationAgent`（`recommendation-v60`）正文真实流式输出：
+  `OpenAICompatibleModelGateway.generate_structured_stream` 启用 `stream=True` 与
+  `stream_options={"include_usage": True}`，经确定性 `JsonStringFieldExtractor`
+  实时提取 `$.response.message` 并由 `DeltaBatcher` 合批写入 `chat_events`；
+  前置意图/规划/摘要与 `PersonalMealRecommendation` / `DietToolsNode` 确认契约保留不变。
+- 支持 `stream_reset`（修订、网关重试及 Worker 崩溃恢复重跑清空旧草稿）、脱敏 `tool_start`/`tool_end`、
+  SSE 自适应轮询及断线 `after` / `Last-Event-ID` / `generation_id` / `offset` 严格去重，
+  终态 `completed` 始终以经 `OutputGuard` 校验的权威快照替换展示并落库。
+- 停止生成采用持久化方案 B：已流出正文经确定性医疗/过敏硬规则检查通过后保留并标记
+  `unverified_partial=True` 及未核对告警落库（刷新一致），同时在下一轮上下文投影、
+  滚动摘要与历史召回中自动隔离为占位说明；命中硬拦截或尚未吐字时回退标准停止提示。
+- 前端新增零依赖纯 React 安全 Markdown 组件 `MarkdownContent.tsx`（禁用 `dangerouslySetInnerHTML`，
+  仅放行 `http/https` 链接，兼容流式未闭合语法），并改为接近底部时非抖动跟随滚动。
+- 容器化工程验证：`ruff`、`mypy`（136 文件）、前端 `typecheck`/`build` 通过；
+  新增流式单测与集成测试 **11 passed**；全量 pytest（Fake/demo 模式，未启用外部服务）
+  **959 passed, 26 skipped, 1 failed**（唯一失败为 Windows CRLF 检出导致的
+  `data/supplemental_ingredients.json` 字节 SHA-256 差异，与流式改动无关）；
+  Playwright 浏览器回归 **17 项全量 + 7 项 `--navigation-only` 通过、0 页面错误**。
+- 本机隔离 `uvicorn` HTTP + 真实 `qwen-plus` 实测（5 次请求，零切备选）：
+  通用问答 TTFT 7.75s / 总 14.68s（56 delta）、菜品推荐 TTFT 11.87s / 总 14.03s（16 delta，
+  卡片与来源一致）、西葫芦炒鸡蛋触发 `stream_reset` 修订后安全降级（TTFT 4.89s）、
+  流式途中 `/cancel`（TTFT 7.22s / 总 7.85s）验证方案 B 部分保留与下轮上下文隔离。
+- 小样本流式实测不代表整体准确率；未在真实模型下跑浏览器实测，未启用外部 PG/Redis/Qdrant 专项，
+  未重打生产镜像或部署。详见[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。
+
 ## 下一餐推荐联动（2026-11-18，本地交付复验）
 
 - 询问个人下一餐时，服务端通过 `get_recommendation_context` 读取本人已保存摄入、
@@ -61,7 +88,7 @@
 | 状态 | 事项 | 已有基础与待补范围 |
 | --- | --- | --- |
 | 本地交付复验 | 根据实际摄入推荐下一餐 | 个人摄入参与模型选菜，熟重与个人份数、餐单确认、吃后入账和更正后再次推荐已联通。[完整方案及验证记录](docs/diet-aware-recommendation-design-2026-11-16.md)。 |
-| 待设计，建议随后 | 真实流式输出 | 已有节点进度、前端delta处理及持久任务；待接通模型正文增量、Markdown、停止、重连去重、最终快照及部分失败语义，并协调发布校验和卡片一致性。 |
+| 本地验收完成 | 真实流式输出 | 已打通 `RecommendationAgent` 真实模型增量、合批 `chat_events`、修订/崩溃 `stream_reset`、断线去重、方案 B 持久化取消与记忆隔离、脱敏工具事件及安全 Markdown 增量渲染。[流式输出验收记录](docs/streaming-output-acceptance-2026-11-29.md)。 |
 | 待设计 | 私人食谱 | 已有公共菜谱与个人食物；待支持完整食谱的创建编辑、食材步骤、份数与营养依据，并供推荐和餐单复用。 |
 | 待完善 | 长期画像与记忆管理 | 已有画像、滚动摘要和基础历史召回；待补字段来源/版本、选择性遗忘、更正失效和更复杂的历史检索。 |
 | 待完善与重新验收 | 回答质量 | 推荐/做法/营养问答已可用；待针对无依据推断、来源条件遗漏和配方一致性处理已知问题，并补完整真实场景回归，不以饮食管理验收代替。 |

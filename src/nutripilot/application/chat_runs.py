@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -122,17 +123,23 @@ class ChatRunService:
     async def subscribe(
         self, run_id: str, user_id: int, after: int = 0
     ) -> AsyncIterator[dict[str, Any]]:
+        last_sent_at = time.monotonic()
         while True:
             events = await asyncio.to_thread(self.store.events, run_id, user_id, after)
             for event in events:
                 after = event["id"]
+                last_sent_at = time.monotonic()
                 yield event
             status = await asyncio.to_thread(self.store.get, run_id, user_id)
             if status["status"] in TERMINAL and after >= status["last_event"]:
                 return
-            if not events:
+            if events:
+                continue
+            now = time.monotonic()
+            if now - last_sent_at >= 1.0:
+                last_sent_at = now
                 yield {"type": "heartbeat", "data": {}, "id": after}
-                await asyncio.sleep(0.5)
+            await asyncio.sleep(0.25 if status["status"] == "queued" else 0.1)
 
     async def wait(self, run: dict[str, Any], user_id: int) -> AgentState:
         async for _ in self.subscribe(run["id"], user_id):

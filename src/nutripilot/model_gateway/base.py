@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Generic, Literal, Protocol, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 ModelOutputT = TypeVar("ModelOutputT", bound=BaseModel)
+DeltaCallback = Callable[[str], None]
+ResetCallback = Callable[[str], None]
 
 
 class ModelImageInput(BaseModel):

@@ -401,7 +401,11 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
                     else:
                         yield f"id: {event['id']}\n" + _sse(event["type"], event["data"])
 
-            return StreamingResponse(durable_events(), media_type="text/event-stream")
+            return StreamingResponse(
+                durable_events(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
 
         async def events() -> AsyncIterator[str]:
             try:
@@ -423,7 +427,11 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
             except ThreadBusyError:
                 yield _sse("error", {"message": "该会话已有请求正在执行，请等待或停止。"})
 
-        return StreamingResponse(events(), media_type="text/event-stream")
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/v1/chat/{thread_id}/confirm", response_model=ChatResponse, tags=["chat"])
     async def confirm(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import defaultdict, deque
 from collections.abc import Callable
@@ -22,7 +23,13 @@ from nutripilot.agent.slots import (
 )
 from nutripilot.domain.enums import Intent
 from nutripilot.domain.models import FinalResponse
-from nutripilot.model_gateway.base import GatewayResult, ModelOutputT, ModelUsage
+from nutripilot.model_gateway.base import (
+    DeltaCallback,
+    GatewayResult,
+    ModelOutputT,
+    ModelUsage,
+    ResetCallback,
+)
 from nutripilot.safety import extract_declared_allergens, merge_dietary_terms
 
 FakeHandler = Callable[[dict[str, Any]], BaseModel | dict[str, Any]]
@@ -120,6 +127,36 @@ class FakeModelGateway:
             model=self.model_name,
             usage=ModelUsage(input_tokens=input_tokens, output_tokens=output_tokens),
         )
+
+    async def generate_structured_stream(
+        self,
+        *,
+        worker: str,
+        system_prompt: str,
+        payload: dict[str, Any],
+        response_model: type[ModelOutputT],
+        prompt_version: str,
+        stream_field: tuple[str, ...] = ("response", "message"),
+        on_delta: DeltaCallback | None = None,
+        on_reset: ResetCallback | None = None,
+    ) -> GatewayResult[ModelOutputT]:
+        del on_reset
+        result = await self.generate_structured(
+            worker=worker,
+            system_prompt=system_prompt,
+            payload=payload,
+            response_model=response_model,
+            prompt_version=prompt_version,
+        )
+        if on_delta is not None:
+            current: Any = result.output.model_dump()
+            for key in stream_field:
+                current = current.get(key) if isinstance(current, dict) else None
+            if isinstance(current, str) and current:
+                for start in range(0, len(current), 20):
+                    on_delta(current[start : start + 20])
+                    await asyncio.sleep(0)
+        return result
 
     @staticmethod
     def _memory_summary(payload: dict[str, Any]) -> dict[str, Any]:

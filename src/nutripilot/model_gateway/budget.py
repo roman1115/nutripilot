@@ -15,10 +15,12 @@ from pydantic import BaseModel
 
 from nutripilot.domain.execution import current_execution
 from nutripilot.model_gateway.base import (
+    DeltaCallback,
     GatewayResult,
     ModelGateway,
     ModelImageInput,
     ModelOutputT,
+    ResetCallback,
     VisionGateway,
 )
 
@@ -238,6 +240,49 @@ class BudgetedModelGateway:
         response_model: type[ModelOutputT],
         prompt_version: str,
     ) -> GatewayResult[ModelOutputT]:
+        return await self._execute_structured(
+            worker=worker,
+            system_prompt=system_prompt,
+            payload=payload,
+            response_model=response_model,
+            prompt_version=prompt_version,
+        )
+
+    async def generate_structured_stream(
+        self,
+        *,
+        worker: str,
+        system_prompt: str,
+        payload: dict[str, Any],
+        response_model: type[ModelOutputT],
+        prompt_version: str,
+        stream_field: tuple[str, ...] = ("response", "message"),
+        on_delta: DeltaCallback | None = None,
+        on_reset: ResetCallback | None = None,
+    ) -> GatewayResult[ModelOutputT]:
+        return await self._execute_structured(
+            worker=worker,
+            system_prompt=system_prompt,
+            payload=payload,
+            response_model=response_model,
+            prompt_version=prompt_version,
+            stream_field=stream_field,
+            on_delta=on_delta,
+            on_reset=on_reset,
+        )
+
+    async def _execute_structured(
+        self,
+        *,
+        worker: str,
+        system_prompt: str,
+        payload: dict[str, Any],
+        response_model: type[ModelOutputT],
+        prompt_version: str,
+        stream_field: tuple[str, ...] | None = None,
+        on_delta: DeltaCallback | None = None,
+        on_reset: ResetCallback | None = None,
+    ) -> GatewayResult[ModelOutputT]:
         budget = current_budget()
         if budget:
             budget.check()
@@ -260,17 +305,30 @@ class BudgetedModelGateway:
         ):
             reserved = min(budget.remaining_tokens, 4096 + len(json.dumps(payload)) // 2)
             await execution.reserve(reserved)
-        result = await self.delegate.generate_structured(
-            worker=worker,
-            system_prompt=system_prompt,
-            payload=payload,
-            response_model=response_model,
-            prompt_version=prompt_version,
-        )
+        stream_fn = getattr(self.delegate, "generate_structured_stream", None)
+        if stream_field is not None and callable(stream_fn):
+            result = await cast("Any", stream_fn)(
+                worker=worker,
+                system_prompt=system_prompt,
+                payload=payload,
+                response_model=response_model,
+                prompt_version=prompt_version,
+                stream_field=stream_field,
+                on_delta=on_delta,
+                on_reset=on_reset,
+            )
+        else:
+            result = await self.delegate.generate_structured(
+                worker=worker,
+                system_prompt=system_prompt,
+                payload=payload,
+                response_model=response_model,
+                prompt_version=prompt_version,
+            )
         if budget and not getattr(self.delegate, "accounts_usage", False):
             budget.add_usage(result.usage.input_tokens, result.usage.output_tokens)
             if reserved and execution and execution.settle:
                 await execution.settle(
                     reserved, result.usage.input_tokens + result.usage.output_tokens
                 )
-        return result
+        return cast("GatewayResult[ModelOutputT]", result)

@@ -221,8 +221,8 @@ class NutritionCalculation(BaseModel):
 class RecommendationDraft(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    status: Literal["completed", "degraded"] = "completed"
     message: str = Field(min_length=1, max_length=6000)
+    status: Literal["completed", "degraded"] = "completed"
     recommendations: list[RecommendationChoice] = Field(default_factory=list, max_length=3)
     source_ids: list[str] = Field(default_factory=list, max_length=12)
     calculations: list[NutritionCalculation] = Field(default_factory=list, max_length=6)

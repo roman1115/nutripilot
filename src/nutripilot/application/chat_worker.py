@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import InterfaceError, OperationalError
 
 from nutripilot.agent.state import AgentState
+from nutripilot.agent.streaming import stream_tracking
 from nutripilot.api.schemas import ChatResponse
 from nutripilot.application.chat_runs import ChatRunService, response_message
 from nutripilot.application.chat_service import ChatService, ThreadNotFoundError
@@ -245,109 +246,119 @@ class ChatWorker:
         state = cast("AgentState", row["state"])
         config = self.chat._config(state["thread_id"])
         handle = current_execution.set(execution)
-        try:
-            checkpoint = await self.chat.graph.compiled.aget_state(config)
-            previous = checkpoint.values or {}
-            completed_checkpoint = previous.get("run_id") == row["id"] and not checkpoint.next
-            if (
-                row["kind"] == "chat"
-                and (not previous or previous.get("run_id") != row["id"])
-                and row["status"] != "cancelling"
-            ):
-                prepared, _ = await self.chat._prepare_turn(
-                    user_id=state["user_id"],
-                    thread_id=state["thread_id"],
-                    message=state["user_message"],
-                    turn_id=state["turn_id"],
-                    trace_id=state["trace_id"],
-                    persist=False,
-                )
-                prepared["run_id"] = row["id"]
-                prepared["current_date"] = state["current_date"]
-                if state.get("diet_submission_anchor"):
-                    prepared["diet_submission_anchor"] = state["diet_submission_anchor"]
-                state = prepared
-            if completed_checkpoint:
-                if previous.get("memory_finalized_run_id") != row["id"]:
-                    previous["response_kind"] = (
-                        "confirmation" if row["kind"] == "confirmation" else "response"
-                    )
-                    await self.chat.graph.compiled.aupdate_state(
-                        config,
-                        {
-                            **finalized_update(cast("AgentState", previous)),
-                            "response_kind": previous["response_kind"],
-                        },
-                        as_node="memory_finalize",
-                    )
-            elif row["status"] == "cancelling":
-                await self.chat.graph._terminate(state, config, "CANCELLED")
-            elif row["attempts"] > self.settings.chat_max_attempts:
-                await self.chat.graph._terminate(state, config, "RECOVERY_LIMIT_EXCEEDED")
-            else:
-                await asyncio.to_thread(
-                    self.store.progress,
-                    row["id"],
-                    row["version"],
-                    "status",
-                    {
-                        "phase": "RECEIVED",
-                        "status": "running",
-                        "run_id": row["id"],
-                        "thread_id": state["thread_id"],
-                        "turn_id": state["turn_id"],
-                        "trace_id": state["trace_id"],
-                    },
-                )
-                async for node, update in self.chat.graph.astream_durable(
-                    state,
-                    config,
-                    seconds=max(0.001, row["deadline_at"] - time.time()),
-                    tokens=max(0, self.settings.agent_token_budget - row["reserved_tokens"]),
+        with stream_tracking() as tracker:
+            try:
+                checkpoint = await self.chat.graph.compiled.aget_state(config)
+                previous = checkpoint.values or {}
+                completed_checkpoint = previous.get("run_id") == row["id"] and not checkpoint.next
+                if (
+                    row["kind"] == "chat"
+                    and (not previous or previous.get("run_id") != row["id"])
+                    and row["status"] != "cancelling"
                 ):
+                    prepared, _ = await self.chat._prepare_turn(
+                        user_id=state["user_id"],
+                        thread_id=state["thread_id"],
+                        message=state["user_message"],
+                        turn_id=state["turn_id"],
+                        trace_id=state["trace_id"],
+                        persist=False,
+                    )
+                    prepared["run_id"] = row["id"]
+                    prepared["current_date"] = state["current_date"]
+                    if state.get("diet_submission_anchor"):
+                        prepared["diet_submission_anchor"] = state["diet_submission_anchor"]
+                    state = prepared
+                if completed_checkpoint:
+                    if previous.get("memory_finalized_run_id") != row["id"]:
+                        previous["response_kind"] = (
+                            "confirmation" if row["kind"] == "confirmation" else "response"
+                        )
+                        await self.chat.graph.compiled.aupdate_state(
+                            config,
+                            {
+                                **finalized_update(cast("AgentState", previous)),
+                                "response_kind": previous["response_kind"],
+                            },
+                            as_node="memory_finalize",
+                        )
+                elif row["status"] == "cancelling":
+                    await self.chat.graph._terminate(state, config, "CANCELLED")
+                elif row["attempts"] > self.settings.chat_max_attempts:
+                    await self.chat.graph._terminate(state, config, "RECOVERY_LIMIT_EXCEEDED")
+                else:
                     await asyncio.to_thread(
                         self.store.progress,
                         row["id"],
                         row["version"],
-                        "progress",
+                        "status",
                         {
-                            "node": node,
-                            "component": node,
-                            "phase": update.get("phase"),
-                            "status": "completed",
+                            "phase": "RECEIVED",
+                            "status": "running",
+                            "run_id": row["id"],
                             "thread_id": state["thread_id"],
+                            "turn_id": state["turn_id"],
                             "trace_id": state["trace_id"],
                         },
                     )
-            execution.finishing = True
-            await self._finish(row)
-        except asyncio.CancelledError:
-            if not execution.suspend:
-                with CancelScope(shield=True):
-                    current = await self.chat.graph.aget_state(config)
-                    if (
-                        not current
-                        or current.get("run_id") != row["id"]
-                        or (current.get("error") or {}).get("code") != "CANCELLED"
+                    if row["attempts"] > 1:
+                        await asyncio.to_thread(
+                            self.store.progress,
+                            row["id"],
+                            row["version"],
+                            "stream_reset",
+                            {
+                                "reason": "recovery",
+                                "generation_id": f"{state['turn_id']}:recovery:{row['attempts']}",
+                                "thread_id": state["thread_id"],
+                                "turn_id": state["turn_id"],
+                                "trace_id": state["trace_id"],
+                            },
+                        )
+                    async for event_type, payload in self.chat.graph.astream_durable(
+                        state,
+                        config,
+                        seconds=max(0.001, row["deadline_at"] - time.time()),
+                        tokens=max(0, self.settings.agent_token_budget - row["reserved_tokens"]),
                     ):
-                        await self.chat.graph._terminate(state, config, "CANCELLED")
-                    await self._finish(row)
-        except ExecutionOwnershipLost:
-            pass
-        except Exception as exc:
-            if isinstance(exc, ModelGatewayError):
-                logger.error("Chat model failed: %s (%s)", row["id"], exc.code)
-            else:
-                logger.exception("Chat execution failed: %s", row["id"])
-            if not execution.suspend and not execution.finishing:
-                with CancelScope(shield=True):
-                    try:
-                        await self.chat.graph._terminate(state, config, "EXECUTION_FAILED")
+                        await asyncio.to_thread(
+                            self.store.progress,
+                            row["id"],
+                            row["version"],
+                            event_type,
+                            payload,
+                        )
+                execution.finishing = True
+                await self._finish(row)
+            except asyncio.CancelledError:
+                if not execution.suspend:
+                    with CancelScope(shield=True):
+                        current = await self.chat.graph.aget_state(config)
+                        if (
+                            not current
+                            or current.get("run_id") != row["id"]
+                            or (current.get("error") or {}).get("code") != "CANCELLED"
+                        ):
+                            await self.chat.graph._terminate(
+                                state, config, "CANCELLED", partial_text=tracker.text()
+                            )
                         await self._finish(row)
-                    except ExecutionOwnershipLost:
-                        pass
-        finally:
-            current_execution.reset(handle)
+            except ExecutionOwnershipLost:
+                pass
+            except Exception as exc:
+                if isinstance(exc, ModelGatewayError):
+                    logger.error("Chat model failed: %s (%s)", row["id"], exc.code)
+                else:
+                    logger.exception("Chat execution failed: %s", row["id"])
+                if not execution.suspend and not execution.finishing:
+                    with CancelScope(shield=True):
+                        try:
+                            await self.chat.graph._terminate(state, config, "EXECUTION_FAILED")
+                            await self._finish(row)
+                        except ExecutionOwnershipLost:
+                            pass
+            finally:
+                current_execution.reset(handle)
 
     async def _finish(self, row: dict[str, Any]) -> None:
         delay = 0.1

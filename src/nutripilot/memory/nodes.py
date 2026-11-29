@@ -59,6 +59,7 @@ def archived_message(message: ConversationMessage) -> AnyMessage:
         "status": (message.response or {}).get("status"),
         "displayed_meals": displayed_meals(message.response or {}),
         "diet_context": (message.response or {}).get("diet_context"),
+        "unverified_partial": bool((message.response or {}).get("unverified_partial")),
     }
     if message.role == "assistant":
         return AIMessage(content=message.content, id=message.id, additional_kwargs=metadata)
@@ -101,6 +102,7 @@ def finalized_update(state: AgentState) -> dict[str, Any]:
                 "created_at": created,
                 "displayed_meals": displayed_meals(response),
                 "diet_context": response.get("diet_context"),
+                "unverified_partial": bool(response.get("unverified_partial")),
             },
         )],
         "response_created_at": created,
@@ -381,6 +383,8 @@ class MemoryNodes:
                 projected_turn = [archived_message(value) for value in nearby]
                 for message in nearby:
                     if message.id in seen or message.id == f"{state['turn_id']}:user":
+                        continue
+                    if (message.response or {}).get("unverified_partial"):
                         continue
                     seen.add(message.id)
                     projection = diet_memory_content(

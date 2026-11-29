@@ -1,4 +1,4 @@
-import { FormEvent, Fragment, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Salad,
@@ -27,6 +27,7 @@ import {
   X,
 } from "lucide-react";
 import { ErrorNotice } from "../../components/Common";
+import { MarkdownContent } from "../../components/MarkdownContent";
 import { ChatDietPreview } from "../diet/ChatDietPreview";
 import { PersonalMealOptions } from "../diet/PersonalMealOptions";
 import { meals } from "../diet/types";
@@ -63,22 +64,45 @@ const promptSuggestions = [
 
 const componentLabels: Record<string, string> = {
   supervisor: "Supervisor 编排",
+  memory_load: "读取对话记忆",
+  context_prepare: "检查上下文预算",
+  summarize: "整理滚动摘要",
+  context_freeze: "锁定对话上下文",
+  history_recall: "检索历史记录",
+  memory_finalize: "保存会话记录",
+  intent: "IntentAgent 理解需求",
   intent_agent: "IntentAgent 理解需求",
   intentagent: "IntentAgent 理解需求",
   clarify: "补全必要信息",
   clarify_node: "补全必要信息",
+  planner: "PlannerAgent 制定计划",
   planner_agent: "PlannerAgent 制定计划",
   planneragent: "PlannerAgent 制定计划",
+  recommendation: "RecommendationAgent 生成建议",
   recommendation_agent: "RecommendationAgent 生成建议",
   recommendationagent: "RecommendationAgent 生成建议",
+  risk: "RiskGuard 安全检查",
   risk_guard: "RiskGuard 安全检查",
   output_guard: "OutputGuard 输出检查",
+  tool: "执行工具",
   tool_executor: "执行工具",
+  diet_tools: "处理饮食数据",
+  diet_commit: "确认饮食写入",
   search_meals: "检索候选餐食",
+  search_foods: "检索食物资料",
   get_nutrition: "查询营养数据",
   get_recipe: "查询菜谱做法",
   get_user_profile: "读取用户画像",
+  get_user_feedback: "读取饮食反馈",
   get_weather_context: "读取天气场景",
+  get_recommendation_context: "读取个人摄入与目标",
+  get_diet_logs: "查询饮食记录",
+  get_meal_plans: "读取周餐单",
+  get_nutrition_targets: "读取营养目标",
+  prepare_intake_draft: "准备饮食草稿",
+  prepare_diet_log_change: "准备记录修改",
+  prepare_meal_plan_change: "准备餐单调整",
+  prepare_target_change: "准备目标调整",
   create_meal_plan: "写入饮食计划",
   record_feedback: "记录用户反馈",
   query_dietary_guidelines: "查询饮食指南",
@@ -266,6 +290,12 @@ function ChatSession({
   const mountedRef = useRef(true);
   const requestRef = useRef<{ content: string; id: string } | null>(null);
   const confirmationRequestRef = useRef<string | null>(null);
+  const streamStateRef = useRef<{ generationId: string | null; offset: number }>({
+    generationId: null,
+    offset: 0,
+  });
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -294,8 +324,20 @@ function ChatSession({
   }, [active, activityOpen]);
 
   useEffect(() => {
-    if (active) messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [active, messages]);
+    if (active && stickToBottomRef.current) {
+      messagesEndRef.current?.scrollIntoView({
+        behavior: isSending ? "auto" : "smooth",
+        block: "end",
+      });
+    }
+  }, [active, isSending, messages]);
+
+  const handleMessagesScroll = () => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    stickToBottomRef.current =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -519,6 +561,7 @@ function ChatSession({
     if (type === "accepted") {
       currentRunRef.current = String(source.id);
       observedRunRef.current = `${String(source.id)}:${String(source.status)}`;
+      streamStateRef.current = { generationId: null, offset: 0 };
       setActivePhase(source.status === "queued" ? "排队中" : "正在生成");
     }
     const traceId = firstString(source.trace_id, metadata.trace_id);
@@ -531,6 +574,74 @@ function ChatSession({
     if (type === "connection") setActivePhase("连接中断，正在重连");
     if (source.phase === "QUEUED") setActivePhase("排队中");
 
+    if (type === "stream_reset") {
+      const generationId = firstString(source.generation_id) ?? null;
+      streamStateRef.current = { generationId, offset: 0 };
+      const reason = firstString(source.reason);
+      setActivePhase(
+        reason === "revision"
+          ? "正在核对并优化回答"
+          : reason === "recovery"
+          ? "正在恢复生成"
+          : "正在重新生成",
+      );
+      updateAssistant(assistantId, (message) => ({
+        ...message,
+        content: "",
+        isStreaming: true,
+      }));
+      return;
+    }
+
+    const isFinal = ["final", "response", "completed", "complete", "done", "final_response"].includes(type) || Boolean(source.final_response);
+    const isDelta = !isFinal && (type === "delta" || type === "token" || type.includes("delta") || type.includes("token"));
+    if (isDelta) {
+      const rawDelta =
+        typeof source.delta === "string"
+          ? source.delta
+          : typeof source.token === "string"
+          ? source.token
+          : "";
+      if (!rawDelta) return;
+      const generationId = firstString(source.generation_id) ?? null;
+      const eventOffset =
+        typeof source.offset === "number" && Number.isFinite(source.offset)
+          ? source.offset
+          : null;
+      let resetRequired = false;
+      if (
+        generationId &&
+        streamStateRef.current.generationId &&
+        generationId !== streamStateRef.current.generationId
+      ) {
+        streamStateRef.current = { generationId, offset: 0 };
+        resetRequired = true;
+      } else if (generationId && !streamStateRef.current.generationId) {
+        streamStateRef.current.generationId = generationId;
+      }
+      let appendText = rawDelta;
+      if (eventOffset !== null) {
+        const currentOffset = streamStateRef.current.offset;
+        if (eventOffset + rawDelta.length <= currentOffset) {
+          return;
+        }
+        if (eventOffset < currentOffset) {
+          appendText = rawDelta.slice(currentOffset - eventOffset);
+        }
+        streamStateRef.current.offset = eventOffset + rawDelta.length;
+      } else {
+        streamStateRef.current.offset += rawDelta.length;
+      }
+      if (!appendText && !resetRequired) return;
+      setActivePhase("正在输出回答");
+      updateAssistant(assistantId, (message) => ({
+        ...message,
+        content: resetRequired ? appendText : `${message.content}${appendText}`,
+        isStreaming: true,
+      }));
+      return;
+    }
+
     const component = firstString(
       source.tool_name,
       source.agent,
@@ -539,8 +650,16 @@ function ChatSession({
       source.phase,
       source.name,
     );
-    const isStart = type.includes("start") || type.includes("running") || type === "progress";
-    const isEnd = type.includes("end") || type.includes("result") || type.includes("complete") || type.includes("finish");
+    const isEnd =
+      type.includes("end") ||
+      type.includes("result") ||
+      type.includes("complete") ||
+      type.includes("finish") ||
+      source.status === "completed" ||
+      source.status === "success";
+    const isStart =
+      (type.includes("start") || type.includes("running") || type === "progress") &&
+      !isEnd;
     const isFailure = type.includes("error") || type.includes("fail") || source.status === "error" || source.status === "failed";
     const isActivity =
       Boolean(component) &&
@@ -574,12 +693,10 @@ function ChatSession({
     }
 
     const content = extractResponseContent(source);
-    const isDelta = type.includes("delta") || type.includes("token");
-    const isFinal = ["final", "response", "completed", "complete", "done", "final_response"].includes(type) || Boolean(source.final_response);
-    if (content && (isDelta || isFinal || type === "message")) {
+    if ((isFinal || type === "message") && (content !== undefined || isFinal)) {
       updateAssistant(assistantId, (message) => ({
         ...message,
-        content: isDelta ? `${message.content}${content}` : content,
+        content: content !== undefined ? content : message.content,
         isStreaming: !isFinal,
       }));
     }
@@ -642,6 +759,7 @@ function ChatSession({
   };
 
   const followRun = async (runId: string, assistantId: string, controller: AbortController) => {
+    streamStateRef.current = { generationId: null, offset: 0 };
     try {
       await subscribeRun(runId, (event) => ingestEvent(event, assistantId), controller.signal);
       if (!mountedRef.current) return;
@@ -687,6 +805,8 @@ function ChatSession({
     setPlanWarnings([]);
     setIsSending(true);
     currentRunRef.current = null;
+    streamStateRef.current = { generationId: null, offset: 0 };
+    stickToBottomRef.current = true;
     setActivePhase("Supervisor 接收请求");
     abortRef.current = new AbortController();
     let confirmationRequested = false;
@@ -991,7 +1111,7 @@ function ChatSession({
           </div>
         </div>
 
-        <div className="messages" aria-live="polite">
+        <div className="messages" aria-live="polite" ref={messagesContainerRef} onScroll={handleMessagesScroll}>
           {restoring ? <p className="history-loading" role="status">正在恢复会话…</p> : null}
           {messages.length === 0 ? (
             <div className="chat-welcome">
@@ -1023,12 +1143,7 @@ function ChatSession({
                   <div className={`message-content${message.role === "assistant" ? " message-content-prose" : ""}`}>
                     {message.content ? (
                       message.role === "assistant"
-                        ? message.content.split(/\n{2,}/).map((paragraph, index) => (
-                          <Fragment key={index}>
-                            {index > 0 ? "\n\n" : null}
-                            <p>{paragraph}</p>
-                          </Fragment>
-                        ))
+                        ? <MarkdownContent content={message.content} streaming={Boolean(message.isStreaming)} />
                         : message.content
                     ) : <span className="stream-placeholder">正在分析请求…</span>}
                   </div>

@@ -130,6 +130,145 @@ def verify_chat_navigation(page: Page) -> list[str]:
         page.remove_listener("request", record_cancellation)
 
 
+def verify_streaming_markdown(page: Page, output_dir: Path) -> list[str]:
+    """Verify incremental deltas, stream_reset, safe Markdown rendering, and final replacement."""
+    run_id = uuid4().hex
+    thread_id_box: list[str] = []
+
+    def submit_run(route: Route) -> None:
+        thread_id = route.request.url.split("/threads/")[1].split("/")[0]
+        thread_id_box.append(thread_id)
+        route.fulfill(
+            status=202,
+            json={
+                "id": run_id,
+                "thread_id": thread_id,
+                "turn_id": uuid4().hex,
+                "trace_id": "",
+                "status": "queued",
+                "kind": "chat",
+            },
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+    def stream_events(route: Route) -> None:
+        thread_id = thread_id_box[-1]
+        final_md = (
+            "### 烹饪要点\n\n"
+            "- **冷水下锅**：受热更均匀\n"
+            "- **控制火候**：水开后转小火\n\n"
+            "参考 [CDC 安全指南](https://www.cdc.gov/food-safety/foods/chicken.html) "
+            "与 [忽略非法脚本](javascript:alert(1))。"
+        )
+        events = [
+            (
+                1,
+                "tool_start",
+                {
+                    "tool_name": "get_recipe",
+                    "call_id": "c1",
+                    "status": "running",
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                2,
+                "delta",
+                {
+                    "delta": "旧草稿第一段，稍后会被重置。",
+                    "generation_id": "g1",
+                    "offset": 0,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                3,
+                "stream_reset",
+                {"reason": "revision", "generation_id": "g2", "thread_id": thread_id},
+            ),
+            (
+                4,
+                "delta",
+                {
+                    "delta": "### 烹饪要点\n\n- **冷水下锅**：",
+                    "generation_id": "g2",
+                    "offset": 0,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                5,
+                "delta",
+                {
+                    "delta": "- **冷水下锅**：受热更均匀",
+                    "generation_id": "g2",
+                    "offset": 9,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                6,
+                "tool_end",
+                {
+                    "tool_name": "get_recipe",
+                    "call_id": "c1",
+                    "status": "success",
+                    "duration_ms": 12.5,
+                    "thread_id": thread_id,
+                },
+            ),
+            (
+                7,
+                "completed",
+                {
+                    "thread_id": thread_id,
+                    "phase": "COMPLETED",
+                    "run_status": "completed",
+                    "final_response": {"message": final_md},
+                },
+            ),
+        ]
+        body = "".join(
+            f"id: {seq}\nevent: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+            for seq, name, data in events
+        )
+        route.fulfill(
+            status=200,
+            headers={"Content-Type": "text/event-stream", "Access-Control-Allow-Origin": "*"},
+            body=body,
+        )
+
+    page.route("**/api/v1/threads/*/runs", submit_run)
+    page.route(f"**/api/v1/runs/{run_id}/events?after=*", stream_events)
+    try:
+        navigate_view(page, "对话")
+        page.get_by_role("button", name="新对话", exact=True).click()
+        composer = page.get_by_role("textbox", name="发送给 NutriPilot 的消息")
+        composer.fill("流式与Markdown回归")
+        page.get_by_role("button", name="发送消息", exact=True).click()
+        prose = page.locator(".message-assistant .markdown-body").last
+        expect(prose.locator("h4")).to_have_text("烹饪要点")
+        expect(prose.locator("li")).to_have_count(2)
+        expect(prose.locator("strong").first).to_have_text("冷水下锅")
+        expect(prose).not_to_contain_text("旧草稿第一段")
+        expect(prose).not_to_contain_text("冷水下锅：- **冷水下锅**")
+        expect(prose.locator("a")).to_have_count(1)
+        expect(prose.locator("a").first).to_have_attribute(
+            "href", "https://www.cdc.gov/food-safety/foods/chicken.html"
+        )
+        for width, height in ((1440, 1000), (390, 844), (320, 740)):
+            page.set_viewport_size({"width": width, "height": height})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path=str(output_dir / "streaming-markdown.png"), full_page=True)
+        return [
+            "streaming reset clears old draft and deduplicates overlapping offsets",
+            "markdown renders headings, bold items, lists, and only safe http(s) links",
+        ]
+    finally:
+        page.unroute("**/api/v1/threads/*/runs", submit_run)
+        page.unroute(f"**/api/v1/runs/{run_id}/events?after=*", stream_events)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:5173")
@@ -365,6 +504,8 @@ def main() -> None:
                 path=str(args.output_dir / "mobile.png"), full_page=True, animations="disabled"
             )
             checks.append("mobile layout fits without horizontal overflow")
+            if not args.real:
+                checks.extend(verify_streaming_markdown(page, args.output_dir))
             assert not errors, errors
             result = {"checks": checks, "page_errors": errors}
             (args.output_dir / "result.json").write_text(

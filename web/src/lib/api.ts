@@ -174,9 +174,10 @@ function parseSseBlock(block: string): ChatStreamEvent | null {
     // Token streams may intentionally send plain text.
   }
   const record = asRecord(parsed);
+  const payloadType = firstString(record.type, record.event);
   return {
     id,
-    type: firstString(record.type, record.event, eventName) || "message",
+    type: (eventName !== "message" ? eventName : payloadType) || "message",
     data: Object.keys(record).length ? record : { content: String(parsed) },
     rawEvent: eventName,
   };
@@ -252,7 +253,13 @@ export async function subscribeRun(
     try {
       const response = await fetch(endpoint(
         `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${cursor}`,
-      ), { headers: baseHeaders(), signal });
+      ), {
+        headers: {
+          ...baseHeaders(),
+          ...(cursor > 0 ? { "Last-Event-ID": String(cursor) } : {}),
+        },
+        signal,
+      });
       if (!response.ok) throw await readError(response);
       let finished = false;
       await consumeSse(response, (event) => {

@@ -17,6 +17,7 @@ from nutripilot.agent.contracts import PlannerOutput
 from nutripilot.agent.nodes.diet import preview_reference
 from nutripilot.agent.personal_meals import OPTION_WORDS, recommendation_save_match
 from nutripilot.agent.state import AgentState
+from nutripilot.agent.streaming import execute_tool_with_events
 from nutripilot.domain.diet import DietError, SubmissionAnchor
 from nutripilot.domain.diet_jobs import ParsedIntake
 from nutripilot.domain.diet_records import DietChangePreview, FoodHit, IntakeDraft
@@ -252,7 +253,9 @@ class DietToolsNode:
                 submission_anchor=anchor,
                 deadline_monotonic=budget.deadline if budget else None,
             )
-            result = await self.executor.execute(call, context, execution)
+            result = await execute_tool_with_events(
+                self.executor, call, context, execution, state=state
+            )
             if not result.ok:
                 if result.error and result.error.code == "AMBIGUOUS_ITEM":
                     return self._clarification(result.error.message)
@@ -350,7 +353,8 @@ class DietToolsNode:
             } for field in ("actuality", "subject", "date", "meal_type", "food", "quantity")],
         }
         budget = current_budget()
-        prepared = await self.executor.execute(
+        prepared = await execute_tool_with_events(
+            self.executor,
             ToolCall(call_id=key, name="prepare_intake_draft", arguments=arguments),
             ToolContext(
                 user_id=state["user_id"], thread_id=state["thread_id"],
@@ -361,6 +365,7 @@ class DietToolsNode:
                 deadline_monotonic=budget.deadline if budget else None,
             ),
             execution,
+            state=state,
         )
         if not prepared.ok:
             return self._clarification(

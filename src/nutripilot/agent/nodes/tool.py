@@ -19,6 +19,7 @@ from nutripilot.agent.planning import (
     candidate_meals_from_results,
 )
 from nutripilot.agent.state import AgentState
+from nutripilot.agent.streaming import execute_tool_with_events
 from nutripilot.domain.enums import Intent, Phase
 from nutripilot.model_gateway.budget import current_budget
 from nutripilot.safety import has_dietary_conflict, merge_dietary_terms
@@ -281,7 +282,9 @@ class ToolExecutionNode:
                 idempotency_key=f"{state['turn_id']}:{call.call_id}",
                 deadline_monotonic=budget.deadline if budget else None,
             )
-            result = await self.executor.execute(call, context, execution_state)
+            result = await execute_tool_with_events(
+                self.executor, call, context, execution_state, state=state
+            )
             if result.status is ToolStatus.CONFIRMATION_REQUIRED:
                 requires_confirmation = True
                 pending_calls = [call.model_dump(mode="json")]

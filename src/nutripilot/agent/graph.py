@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -34,6 +35,7 @@ from nutripilot.agent.routing import (
     route_entry,
 )
 from nutripilot.agent.state import AgentState, state_identity
+from nutripilot.agent.streaming import stream_tracking
 from nutripilot.domain.enums import Intent, Phase
 from nutripilot.domain.execution import current_execution
 from nutripilot.domain.models import DietMemoryReference, FinalResponse
@@ -45,7 +47,8 @@ from nutripilot.model_gateway.budget import (
     ExecutionLimitExceeded,
     execution_budget,
 )
-from nutripilot.safety import OutputGuard, RiskGuard
+from nutripilot.safety import OutputGuard, RiskGuard, merge_dietary_terms
+from nutripilot.safety.guards import extract_declared_allergens
 from nutripilot.tools import ToolExecutor
 from nutripilot.tracing import TraceRecorder
 
@@ -113,18 +116,22 @@ class AgentGraph:
         if same_run and not snapshot.next:
             return
         graph_input = None if same_run else state
-        with execution_budget(
-            seconds=seconds, tokens=tokens, context_window=self.memory.context_window,
+        with (
+            stream_tracking() as tracker,
+            execution_budget(
+                seconds=seconds, tokens=tokens, context_window=self.memory.context_window,
+            ),
         ):
             try:
                 async with asyncio.timeout(seconds):
                     async for chunk in self.compiled.astream(
-                        graph_input, config=config, stream_mode="updates", durability="sync"
+                        graph_input,
+                        config=config,
+                        stream_mode=["updates", "custom"],
+                        durability="sync",
                     ):
-                        if isinstance(chunk, dict):
-                            for node, update in chunk.items():
-                                if isinstance(node, str) and isinstance(update, dict):
-                                    yield node, update
+                        for event_type, payload in _iter_stream_events(chunk, state):
+                            yield event_type, payload
             except (TimeoutError, ExecutionLimitExceeded) as exc:
                 code = exc.code if isinstance(exc, ExecutionLimitExceeded) else "DEADLINE_EXCEEDED"
                 await self._terminate(state, config, code)
@@ -132,7 +139,9 @@ class AgentGraph:
                 execution = current_execution.get()
                 if execution is None or not execution.suspend:
                     with CancelScope(shield=True):
-                        await self._terminate(state, config, "CANCELLED")
+                        await self._terminate(
+                            state, config, "CANCELLED", partial_text=tracker.text()
+                        )
                 raise
 
     async def astream_updates(
@@ -141,27 +150,34 @@ class AgentGraph:
         config: dict[str, Any],
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         config = {"recursion_limit": self.recursion_limit, **config}
-        with execution_budget(
-            seconds=self.deadline_seconds, tokens=self.token_budget,
-            context_window=self.memory.context_window,
+        with (
+            stream_tracking() as tracker,
+            execution_budget(
+                seconds=self.deadline_seconds, tokens=self.token_budget,
+                context_window=self.memory.context_window,
+            ),
         ):
             try:
                 async with asyncio.timeout(self.deadline_seconds):
                     async for chunk in self.compiled.astream(
-                        state, config=config, stream_mode="updates", durability="sync"
+                        state,
+                        config=config,
+                        stream_mode=["updates", "custom"],
+                        durability="sync",
                     ):
-                        if not isinstance(chunk, dict):
-                            continue
-                        for node, update in chunk.items():
-                            if isinstance(node, str) and isinstance(update, dict):
-                                yield node, cast("dict[str, Any]", update)
+                        for event_type, payload in _iter_stream_events(chunk, state):
+                            yield event_type, payload
             except (TimeoutError, ExecutionLimitExceeded) as exc:
                 code = exc.code if isinstance(exc, ExecutionLimitExceeded) else "DEADLINE_EXCEEDED"
                 terminated = await self._terminate(state, config, code)
-                yield "budget", cast("dict[str, Any]", terminated)
+                yield "progress", _node_progress_payload(
+                    state, "budget", cast("dict[str, Any]", terminated)
+                )
             except asyncio.CancelledError:
                 with CancelScope(shield=True):
-                    await self._terminate(state, config, "CANCELLED")
+                    await self._terminate(
+                        state, config, "CANCELLED", partial_text=tracker.text()
+                    )
                 raise
 
     def _record_termination(self, state: AgentState, code: str) -> None:
@@ -176,7 +192,14 @@ class AgentGraph:
             payload={"code": code},
         )
 
-    async def _terminate(self, state: AgentState, config: dict[str, Any], code: str) -> AgentState:
+    async def _terminate(
+        self,
+        state: AgentState,
+        config: dict[str, Any],
+        code: str,
+        *,
+        partial_text: str | None = None,
+    ) -> AgentState:
         current = await self.aget_state(config)
         if current and current.get("run_id") == state.get("run_id") and (
             current.get("turn_id") == state.get("turn_id")
@@ -185,31 +208,10 @@ class AgentGraph:
         elif current:
             state = cast("AgentState", {**current, **state})
         self._record_termination(state, code)
-        response = FinalResponse(
-            status="degraded",
-            message=(
-                "已停止本轮请求。已经完成的数据写入不会因停止而撤销，请核对已保存计划。"
-                if code == "CANCELLED"
-                else "本次请求达到总时限，已停止继续调用。"
-                if code == "DEADLINE_EXCEEDED"
-                else "本次请求达到 Token 预算，已停止继续调用。"
-                if code == "TOKEN_BUDGET_EXCEEDED"
-                else "本次资料超出模型上下文容量，请缩小问题范围后重试。"
-                if code == "CONTEXT_WINDOW_EXCEEDED"
-                else "历史资料尚未完整载入，本次未继续生成，请缩小历史范围后重试。"
-                if code == "CONTEXT_HISTORY_INCOMPLETE"
-                else "本次任务恢复次数已达上限，请重试。"
-                if code == "RECOVERY_LIMIT_EXCEEDED"
-                else "本次任务执行失败，请重试；已完成的数据写入仍保留。"
-            ),
-            suggested_actions=["缩小需求范围后重试"],
-            diet_context=(
-                DietMemoryReference(state="cancelled" if code == "CANCELLED" else "failed")
-                if state.get("intent") == Intent.DIET_MANAGEMENT.value
-                or state.get("diet_operation")
-                or state.get("pending_diet_preview_ref")
-                else None
-            ),
+        response = (
+            _partial_cancelled_response(state, partial_text.strip())
+            if code == "CANCELLED" and partial_text and partial_text.strip()
+            else _termination_response(state, code)
         )
         update: dict[str, Any] = {
             **state_identity(state),
@@ -393,3 +395,112 @@ async def tool_failure(state: AgentState) -> dict[str, Any]:
         "error": error,
         "final_response": response.model_dump(mode="json"),
     }
+
+
+def _node_progress_payload(
+    state: AgentState, node: str, update: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "node": node,
+        "component": node,
+        "phase": update.get("phase"),
+        "status": "completed",
+        "thread_id": state["thread_id"],
+        "turn_id": state["turn_id"],
+        "trace_id": state["trace_id"],
+    }
+
+
+def _iter_stream_events(chunk: Any, state: AgentState) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(chunk, tuple) and len(chunk) == 2:
+        mode, data = chunk
+        if mode == "custom" and isinstance(data, tuple) and len(data) == 2:
+            event_type, payload = data
+            if isinstance(event_type, str) and isinstance(payload, dict):
+                events.append((event_type, cast("dict[str, Any]", payload)))
+        elif mode == "updates" and isinstance(data, dict):
+            for node, update in data.items():
+                if isinstance(node, str) and isinstance(update, dict):
+                    payload = _node_progress_payload(
+                        state, node, cast("dict[str, Any]", update)
+                    )
+                    events.append(("progress", payload))
+    elif isinstance(chunk, dict):
+        for node, update in chunk.items():
+            if isinstance(node, str) and isinstance(update, dict):
+                payload = _node_progress_payload(
+                    state, node, cast("dict[str, Any]", update)
+                )
+                events.append(("progress", payload))
+    return events
+
+
+def _termination_diet_context(state: AgentState, code: str) -> DietMemoryReference | None:
+    if (
+        state.get("intent") == Intent.DIET_MANAGEMENT.value
+        or state.get("diet_operation")
+        or state.get("pending_diet_preview_ref")
+    ):
+        return DietMemoryReference(state="cancelled" if code == "CANCELLED" else "failed")
+    return None
+
+
+def _termination_response(state: AgentState, code: str) -> FinalResponse:
+    return FinalResponse(
+        status="degraded",
+        message=(
+            "已停止本轮请求。已经完成的数据写入不会因停止而撤销，请核对已保存计划。"
+            if code == "CANCELLED"
+            else "本次请求达到总时限，已停止继续调用。"
+            if code == "DEADLINE_EXCEEDED"
+            else "本次请求达到 Token 预算，已停止继续调用。"
+            if code == "TOKEN_BUDGET_EXCEEDED"
+            else "本次资料超出模型上下文容量，请缩小问题范围后重试。"
+            if code == "CONTEXT_WINDOW_EXCEEDED"
+            else "历史资料尚未完整载入，本次未继续生成，请缩小历史范围后重试。"
+            if code == "CONTEXT_HISTORY_INCOMPLETE"
+            else "本次任务恢复次数已达上限，请重试。"
+            if code == "RECOVERY_LIMIT_EXCEEDED"
+            else "本次任务执行失败，请重试；已完成的数据写入仍保留。"
+        ),
+        suggested_actions=["缩小需求范围后重试"],
+        diet_context=_termination_diet_context(state, code),
+    )
+
+
+def _partial_cancelled_response(state: AgentState, partial: str) -> FinalResponse:
+    declared = merge_dietary_terms(state.get("dietary_constraints", {}).get("allergens"))
+    exclusions = merge_dietary_terms(
+        declared,
+        state.get("dietary_constraints", {}).get("excluded_ingredients"),
+        state.get("slots", {}).get("allergens"),
+        state.get("slots", {}).get("dislikes"),
+        state.get("slots", {}).get("excluded_ingredients"),
+    )
+    candidate = FinalResponse(
+        status="degraded",
+        message=partial,
+        unverified_partial=True,
+        warnings=[
+            "已停止生成；以上为中断前输出的部分内容，未经完整核对。"
+            "已经完成的数据写入不会因停止而撤销，请核对已保存计划。"
+        ],
+        suggested_actions=["缩小需求范围后重试"],
+        diet_context=_termination_diet_context(state, "CANCELLED"),
+    )
+    guarded, _ = OutputGuard().validate(
+        candidate,
+        allowed_meal_ids=set(),
+        dietary_exclusions=exclusions,
+    )
+    has_unverified_allergy_claim = bool(re.search(r"你.{0,16}过敏", partial)) and (
+        not (claimed := extract_declared_allergens(partial)) or bool(set(claimed) - set(declared))
+    )
+    has_false_safety_claim = bool(
+        re.search(r"(?:不含|没有|无)(?:任何|常见|已知)?过敏原", partial)
+        or re.search(r"你.{0,16}(?:患有|确诊)|治愈|替代药物|停药|处方", partial)
+    )
+    if guarded.status == "blocked" or has_unverified_allergy_claim or has_false_safety_claim:
+        return _termination_response(state, "CANCELLED")
+    return guarded
