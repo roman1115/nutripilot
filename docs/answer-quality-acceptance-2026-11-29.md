@@ -5,6 +5,11 @@
 最终版本：`recommendation-v61`（沿用 `intent-v22`、`planner-v18`）。  
 范围：在保持「直接回答 + 真实流式输出」架构、不恢复在线全文模型审核与数字门禁、不修改前端代码（`web/`）及不新增依赖/数据库迁移的前提下，完成确定性规则误伤修复、配方版本上下文透传、`recommendation-v61` 提示词收敛、真实 `qwen-plus` 基线与改后对比复验，以及启用外部基础设施的全量工程回归。
 
+## 验收决定
+
+- 2026-11-29 xerina 确认本阶段回答质量专项治理**验收通过**。
+- 在不恢复在线全文审核的既定边界下，仍存在第 17 轮触发安全红线降级、`D2` 附带常见规格范围与 `A1/A3` 自拟蛋白门槛等残余边界，转入后续结合离线评测持续优化；不将本阶段有限样本结论折算为全目录整体准确率。
+
 ---
 
 ## 1. 改造前基线摸底（真实 `qwen-plus`，12 轮）
@@ -51,6 +56,7 @@
 - `pytest -rs -o faulthandler_timeout=60`（`NUTRIPILOT_TEST_EXTERNAL=1`）：**1002 passed, 3 skipped, 0 failed（263.33s / 4m 23s）**。
   - 3 项跳过均按环境门控：`test_real_isolated_schema_dump_and_restore` 与 `test_offline_backup_command_restores_media_and_replays_current_deletions`（未设 `NUTRIPILOT_TEST_BACKUP=1`，测试容器内无 `docker` CLI），以及 `test_twenty_owners_with_ten_thousand_records_each`（未设 `NUTRIPILOT_TEST_DIET_LOAD=1`）。
   - 单元测试补充位于 [`tests/unit/test_answer_safety.py`](../tests/unit/test_answer_safety.py)，覆盖上述所有新增规则与回归场景。
+- 远端托管 CI（GitHub Actions Run `46260935810`，提交 `3075a3b`）：`backend`（4m 31s）、`frontend`（9s）、`browser`（48s）三项全部 **success**。
 
 ---
 
